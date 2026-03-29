@@ -1,0 +1,5 @@
+runs/*
+dataset/*
+scene*
+.vscode
+__pycache__
