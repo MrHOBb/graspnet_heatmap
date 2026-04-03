@@ -4,12 +4,11 @@
 
 import argparse
 from pathlib import Path
-from typing import Iterable, List
+from typing import List
 
 import numpy as np
 from PIL import Image
 import torch
-import matplotlib.pyplot as plt
 from torchvision.transforms import functional as TF
 
 
@@ -20,14 +19,6 @@ def normalize_imagenet(x: torch.Tensor) -> torch.Tensor:
     mean = torch.tensor([0.485, 0.456, 0.406], dtype=x.dtype).view(3, 1, 1)
     std = torch.tensor([0.229, 0.224, 0.225], dtype=x.dtype).view(3, 1, 1)
     return (x - mean) / std
-
-
-def colorize_heatmap(hm: np.ndarray) -> np.ndarray:
-    hm = np.clip(hm, 0.0, 1.0)
-    cmap = plt.get_cmap("jet")
-    rgba = cmap(hm)
-    rgb = (rgba[..., :3] * 255).astype(np.uint8)
-    return rgb
 
 
 def collect_images(input_path: Path) -> List[Path]:
@@ -45,11 +36,15 @@ def collect_images(input_path: Path) -> List[Path]:
     raise RuntimeError(f"Input path does not exist: {input_path}")
 
 
-def preprocess_image(image_path: Path, image_size: tuple[int, int], device: str) -> torch.Tensor:
+def load_and_resize_rgb(image_path: Path, image_size: tuple[int, int]) -> Image.Image:
     h, w = image_size
     img = Image.open(image_path).convert("RGB")
     img = img.resize((w, h), resample=Image.BILINEAR)
+    return img
 
+
+def preprocess_image(image_path: Path, image_size: tuple[int, int], device: str) -> torch.Tensor:
+    img = load_and_resize_rgb(image_path, image_size)
     x = TF.to_tensor(img)
     x = normalize_imagenet(x)
     x = x.unsqueeze(0).to(device)
@@ -69,27 +64,52 @@ def infer_one(
     return pred
 
 
+def overlay_heatmap_on_image(
+    rgb_img: Image.Image,
+    pred: np.ndarray,
+    alpha: float = 0.55,
+) -> np.ndarray:
+    """
+    Overlays the predicted heatmap directly on the RGB image.
+    The heatmap is shown as a red intensity mask.
+    """
+    rgb = np.asarray(rgb_img).astype(np.float32) / 255.0
+    hm = np.clip(pred, 0.0, 1.0).astype(np.float32)
+
+    # Red overlay proportional to heatmap strength
+    overlay = rgb.copy()
+    overlay[..., 0] = np.maximum(overlay[..., 0], hm)  # boost red channel
+
+    out = (1.0 - alpha * hm[..., None]) * rgb + (alpha * hm[..., None]) * overlay
+    out = np.clip(out, 0.0, 1.0)
+    return (out * 255).astype(np.uint8)
+
+
 def save_outputs(
     pred: np.ndarray,
     image_path: Path,
     output_dir: Path,
+    image_size: tuple[int, int],
     threshold: float | None,
+    overlay_alpha: float,
 ) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     stem = image_path.stem
 
     pred_gray = (np.clip(pred, 0.0, 1.0) * 255).astype(np.uint8)
-    pred_color = colorize_heatmap(pred)
+
+    rgb_img = load_and_resize_rgb(image_path, image_size)
+    pred_overlay = overlay_heatmap_on_image(rgb_img, pred, alpha=overlay_alpha)
 
     gray_path = output_dir / f"{stem}_pred_gray.png"
-    color_path = output_dir / f"{stem}_pred_color.png"
+    overlay_path = output_dir / f"{stem}_pred_overlay.png"
 
     Image.fromarray(pred_gray).save(gray_path)
-    Image.fromarray(pred_color).save(color_path)
+    Image.fromarray(pred_overlay).save(overlay_path)
 
     print(f"Saved: {gray_path}")
-    print(f"Saved: {color_path}")
+    print(f"Saved: {overlay_path}")
 
     if threshold is not None:
         pred_bin = (pred >= threshold).astype(np.uint8) * 255
@@ -105,11 +125,13 @@ def main() -> None:
     parser.add_argument(
         "--model",
         type=str,
+        required=True,
         help="Path to exported TorchScript model (.ts or .pt)",
     )
     parser.add_argument(
         "--input",
         type=str,
+        required=True,
         help="Path to one image or a folder of images",
     )
     parser.add_argument(
@@ -142,12 +164,20 @@ def main() -> None:
         default=None,
         help="Optional threshold in [0,1] for saving a binary output image",
     )
+    parser.add_argument(
+        "--overlay-alpha",
+        type=float,
+        default=0.55,
+        help="Overlay strength in [0,1]",
+    )
 
     args = parser.parse_args()
 
-    if args.threshold is not None:
-        if not (0.0 <= args.threshold <= 1.0):
-            raise ValueError("--threshold must be between 0 and 1")
+    if args.threshold is not None and not (0.0 <= args.threshold <= 1.0):
+        raise ValueError("--threshold must be between 0 and 1")
+
+    if not (0.0 <= args.overlay_alpha <= 1.0):
+        raise ValueError("--overlay-alpha must be between 0 and 1")
 
     model_path = Path(args.model)
     input_path = Path(args.input)
@@ -178,7 +208,9 @@ def main() -> None:
             pred=pred,
             image_path=image_path,
             output_dir=output_dir,
+            image_size=image_size,
             threshold=args.threshold,
+            overlay_alpha=args.overlay_alpha,
         )
 
 
