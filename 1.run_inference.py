@@ -9,6 +9,7 @@ from typing import List
 import numpy as np
 from PIL import Image
 import torch
+import matplotlib.pyplot as plt
 from torchvision.transforms import functional as TF
 
 
@@ -51,6 +52,25 @@ def preprocess_image(image_path: Path, image_size: tuple[int, int], device: str)
     return x
 
 
+def colorize_heatmap(hm: np.ndarray) -> np.ndarray:
+    hm = np.clip(hm, 0.0, 1.0)
+    cmap = plt.get_cmap("jet")
+    rgba = cmap(hm)
+    rgb = (rgba[..., :3] * 255).astype(np.uint8)
+    return rgb
+
+
+def overlay_heatmap_on_rgb(rgb: np.ndarray, hm: np.ndarray, alpha: float = 0.45) -> np.ndarray:
+    """
+    Same style as training:
+    RGB blended with a JET-colored heatmap.
+    """
+    heat = colorize_heatmap(hm).astype(np.float32) / 255.0
+    rgb = rgb.astype(np.float32) / 255.0
+    out = (1.0 - alpha) * rgb + alpha * heat
+    return np.clip(out, 0.0, 1.0)
+
+
 @torch.no_grad()
 def infer_one(
     model: torch.jit.ScriptModule,
@@ -62,27 +82,6 @@ def infer_one(
     logits = model(x)
     pred = torch.sigmoid(logits)[0, 0].detach().cpu().numpy()
     return pred
-
-
-def overlay_heatmap_on_image(
-    rgb_img: Image.Image,
-    pred: np.ndarray,
-    alpha: float = 0.55,
-) -> np.ndarray:
-    """
-    Overlays the predicted heatmap directly on the RGB image.
-    The heatmap is shown as a red intensity mask.
-    """
-    rgb = np.asarray(rgb_img).astype(np.float32) / 255.0
-    hm = np.clip(pred, 0.0, 1.0).astype(np.float32)
-
-    # Red overlay proportional to heatmap strength
-    overlay = rgb.copy()
-    overlay[..., 0] = np.maximum(overlay[..., 0], hm)  # boost red channel
-
-    out = (1.0 - alpha * hm[..., None]) * rgb + (alpha * hm[..., None]) * overlay
-    out = np.clip(out, 0.0, 1.0)
-    return (out * 255).astype(np.uint8)
 
 
 def save_outputs(
@@ -100,7 +99,9 @@ def save_outputs(
     pred_gray = (np.clip(pred, 0.0, 1.0) * 255).astype(np.uint8)
 
     rgb_img = load_and_resize_rgb(image_path, image_size)
-    pred_overlay = overlay_heatmap_on_image(rgb_img, pred, alpha=overlay_alpha)
+    rgb_np = np.asarray(rgb_img)
+    pred_overlay = overlay_heatmap_on_rgb(rgb_np, pred, alpha=overlay_alpha)
+    pred_overlay = (pred_overlay * 255).astype(np.uint8)
 
     gray_path = output_dir / f"{stem}_pred_gray.png"
     overlay_path = output_dir / f"{stem}_pred_overlay.png"
@@ -161,20 +162,21 @@ def main() -> None:
     parser.add_argument(
         "--threshold",
         type=float,
-        default=None,
+        default=0.1,
         help="Optional threshold in [0,1] for saving a binary output image",
     )
     parser.add_argument(
         "--overlay-alpha",
         type=float,
-        default=0.55,
-        help="Overlay strength in [0,1]",
+        default=0.45,
+        help="Overlay strength in [0,1], same style as training overlay",
     )
 
     args = parser.parse_args()
 
-    if args.threshold is not None and not (0.0 <= args.threshold <= 1.0):
-        raise ValueError("--threshold must be between 0 and 1")
+    if args.threshold is not None:
+        if not (0.0 <= args.threshold <= 1.0):
+            raise ValueError("--threshold must be between 0 and 1")
 
     if not (0.0 <= args.overlay_alpha <= 1.0):
         raise ValueError("--overlay-alpha must be between 0 and 1")
